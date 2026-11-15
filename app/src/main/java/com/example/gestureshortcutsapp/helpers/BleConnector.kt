@@ -5,7 +5,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
-// Інтерфейс згідно з вимогами Л.Р. №2
 interface IBleConnector {
     fun scanDevices(): Flow<List<String>>
     suspend fun connect(deviceId: String): Boolean

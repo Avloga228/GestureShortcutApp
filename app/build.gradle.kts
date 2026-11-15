@@ -55,4 +55,8 @@ dependencies {
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+    // Retrofit для мережевих запитів
+    implementation("com.squareup.retrofit2:retrofit:2.9.0")
+    // Конвертер Gson для перетворення об'єктів Kotlin у JSON
+    implementation("com.squareup.retrofit2:converter-gson:2.9.0")
 }

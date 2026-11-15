@@ -11,6 +11,8 @@ enum class GestureType(val title: String, val command: String) {
 enum class BleState { DISCONNECTED, SCANNING, CONNECTED }
 
 // State - стан екрана
+enum class SyncStatus { IDLE, SYNCING, SUCCESS, ERROR }
+
 data class MonitorState(
     // Дані сенсора
     val x: Float = 0f,
@@ -23,7 +25,9 @@ data class MonitorState(
     val bleState: BleState = BleState.DISCONNECTED,
     val foundDevices: List<String> = emptyList(),
     val connectedDevice: String? = null,
-    val terminalLogs: List<String> = emptyList() // Для логування на екрані
+    val terminalLogs: List<String> = emptyList(),
+
+    val syncStatus: SyncStatus = SyncStatus.IDLE
 )
 
 // Action - що зробив користувач
@@ -35,6 +39,8 @@ sealed interface MonitorAction {
     data object ScanBleClick : MonitorAction
     data class ConnectDeviceClick(val deviceId: String) : MonitorAction
     data object DisconnectBleClick : MonitorAction
+
+    data object ForceSyncClick : MonitorAction
 }
 
 // Event - разові події

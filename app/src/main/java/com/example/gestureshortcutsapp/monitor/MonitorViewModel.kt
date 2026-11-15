@@ -5,6 +5,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.gestureshortcutsapp.helpers.MockBleScanner
 import com.example.gestureshortcutsapp.helpers.SensorReader
+import com.example.gestureshortcutsapp.repository.SensorReading
+import com.example.gestureshortcutsapp.repository.SensorRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -16,6 +18,8 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
     // Помічники (Helpers)
     private val sensorReader = SensorReader(app)
     private val bleConnector = MockBleScanner()
+
+    private val repository = SensorRepository()
 
     // State та Event (MVI)
     private val _state = MutableStateFlow(MonitorState())
@@ -38,6 +42,7 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
             MonitorAction.ScanBleClick -> scanBleDevices()
             is MonitorAction.ConnectDeviceClick -> connectBleDevice(action.deviceId)
             MonitorAction.DisconnectBleClick -> disconnectBle()
+            MonitorAction.ForceSyncClick -> forceSyncCurrentData()
         }
     }
 
@@ -78,8 +83,36 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
         if (detectedGesture != lastGesture && detectedGesture != GestureType.IDLE) {
             lastGesture = detectedGesture
             sendBleCommand(detectedGesture.command)
+
+            // НОВЕ: Відправка в хмару при виявленні жесту (дельта-зміна)
+            uploadDataToCloud(SensorReading(detectedGesture.name, ax, ay, az))
         } else if (detectedGesture == GestureType.IDLE) {
             lastGesture = GestureType.IDLE
+        }
+    }
+
+    private fun forceSyncCurrentData() {
+        val currentState = _state.value
+        uploadDataToCloud(SensorReading(currentState.currentGesture.name, currentState.x, currentState.y, currentState.z))
+    }
+
+    private fun uploadDataToCloud(reading: SensorReading) {
+        // Запуск фонової корутини
+        viewModelScope.launch {
+            _state.update { it.copy(syncStatus = SyncStatus.SYNCING) }
+            logToTerminal("Відправка в хмару: ${reading.sensorType}...")
+
+            repository.save(reading)
+                .onSuccess {
+                    _state.update { it.copy(syncStatus = SyncStatus.SUCCESS) }
+                    logToTerminal("Успішно збережено в хмарі!")
+                }
+                .onFailure { error ->
+                    // Випадок відсутності інтернету або помилки сервера
+                    _state.update { it.copy(syncStatus = SyncStatus.ERROR) }
+                    logToTerminal("Помилка хмари: ${error.message}")
+                    _events.send(MonitorEvent.ShowToast("Помилка мережі. Статус: Pending"))
+                }
         }
     }
 
