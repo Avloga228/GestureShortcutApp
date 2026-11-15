@@ -3,25 +3,34 @@ package com.example.gestureshortcutsapp.monitor
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.gestureshortcutsapp.helpers.DecisionEngine
 import com.example.gestureshortcutsapp.helpers.MockBleScanner
 import com.example.gestureshortcutsapp.helpers.SensorReader
+import com.example.gestureshortcutsapp.helpers.SmartActuator
 import com.example.gestureshortcutsapp.repository.SensorReading
 import com.example.gestureshortcutsapp.repository.SensorRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sqrt
 
 class MonitorViewModel(app: Application) : AndroidViewModel(app) {
-    // Помічники (Helpers)
+
+    // Помічники та репозиторій
     private val sensorReader = SensorReader(app)
     private val bleConnector = MockBleScanner()
-
+    private val smartActuator = SmartActuator(app)
+    private val decisionEngine = DecisionEngine()
     private val repository = SensorRepository()
 
-    // State та Event (MVI)
     private val _state = MutableStateFlow(MonitorState())
     val state: StateFlow<MonitorState> = _state.asStateFlow()
 
@@ -29,38 +38,74 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
     val events = _events.receiveAsFlow()
 
     private var sensorJob: Job? = null
+    private var pollingJob: Job? = null
+    private var autoFlashOffJob: Job? = null
 
-    // Змінні для фільтрації жестів
     private var lastShakeTimestamp: Long = 0L
     private var lastGesture: GestureType = GestureType.IDLE
 
-    // Єдиний вхід у ViewModel
     fun onAction(action: MonitorAction) {
         when (action) {
-            MonitorAction.StartSensor -> startSensor()
-            MonitorAction.StopSensor -> stopSensor()
+            MonitorAction.StartSensor -> startMonitoring()
+            MonitorAction.StopSensor -> stopMonitoring()
             MonitorAction.ScanBleClick -> scanBleDevices()
             is MonitorAction.ConnectDeviceClick -> connectBleDevice(action.deviceId)
             MonitorAction.DisconnectBleClick -> disconnectBle()
             MonitorAction.ForceSyncClick -> forceSyncCurrentData()
-        }
-    }
+            MonitorAction.PollRemoteCommandClick -> checkRemoteRelayOnce()
 
-    private fun startSensor() {
-        if (sensorJob != null) return
-        _state.update { it.copy(isSensorRunning = true) }
-
-        sensorJob = viewModelScope.launch {
-            sensorReader.readings().collect { v ->
-                processSensorData(v[0], v[1], v[2])
+            // Обробка ручного керування актуаторами (Manual Control)
+            is MonitorAction.ToggleFlashlightClick -> setFlashlightState(action.enabled, isManual = true)
+            is MonitorAction.ToggleAutoModeClick -> {
+                _state.update { it.copy(isAutoControlEnabled = action.enabled) }
+                logToTerminal("Авторежим актуаторів: ${if (action.enabled) "УВІМК" else "ВИМК"}")
+            }
+            MonitorAction.TestAlarmClick -> {
+                smartActuator.triggerAlarm()
+                logToTerminal("Manual: Тест вібросигналу")
             }
         }
     }
 
-    private fun stopSensor() {
+    private fun startMonitoring() {
+        if (sensorJob == null) {
+            _state.update { it.copy(isSensorRunning = true) }
+            sensorJob = viewModelScope.launch {
+                sensorReader.readings().collect { v ->
+                    processSensorData(v[0], v[1], v[2])
+                }
+            }
+        }
+
+        // Запуск періодичного опитування хмари (Polling кожні 5 секунд)
+        if (pollingJob == null) {
+            pollingJob = viewModelScope.launch {
+                while (isActive) {
+                    checkRemoteRelayOnce(silent = true)
+                    delay(5000L)
+                }
+            }
+        }
+    }
+
+    private fun stopMonitoring() {
         sensorJob?.cancel()
         sensorJob = null
-        _state.update { it.copy(isSensorRunning = false, currentGesture = GestureType.IDLE) }
+        pollingJob?.cancel()
+        pollingJob = null
+        autoFlashOffJob?.cancel()
+
+        // Гарантовано вимикаємо ліхтарик при згортанні програми
+        if (_state.value.isFlashlightOn) {
+            smartActuator.toggleFlashlight(false)
+        }
+        _state.update {
+            it.copy(
+                isSensorRunning = false,
+                currentGesture = GestureType.IDLE,
+                isFlashlightOn = false
+            )
+        }
     }
 
     private fun processSensorData(ax: Float, ay: Float, az: Float) {
@@ -79,48 +124,76 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
 
         _state.update { it.copy(x = ax, y = ay, z = az, currentGesture = detectedGesture) }
 
-        // Якщо жест змінився на активний, відправляємо BLE команду
+        // Реагуємо лише в момент зміни жесту на новий активний стан
         if (detectedGesture != lastGesture && detectedGesture != GestureType.IDLE) {
             lastGesture = detectedGesture
+
+            // 1. Відправка команди по BLE (Л.Р. 2)
             sendBleCommand(detectedGesture.command)
 
-            // НОВЕ: Відправка в хмару при виявленні жесту (дельта-зміна)
+            // 2. Відправка телеметрії в хмару (Л.Р. 3)
             uploadDataToCloud(SensorReading(detectedGesture.name, ax, ay, az))
+
+            // 3. Прийняття рішення та активація виконавчих пристроїв (Л.Р. 4)
+            val decision = decisionEngine.evaluate(
+                gesture = detectedGesture,
+                magnitude = mag,
+                shakeThreshold = 12.5f,
+                isAutoControlEnabled = _state.value.isAutoControlEnabled
+            )
+
+            if (decision.triggerAlarmVibration) {
+                smartActuator.triggerAlarm()
+                logToTerminal("АВТО-ТРИВОГА: Вібрація + Ліхтарик")
+            } else if (decision.triggerShortHaptic) {
+                smartActuator.triggerHapticClick()
+                logToTerminal("Відгук: ${decision.reason}")
+            }
+
+            if (decision.activateFlashlight) {
+                setFlashlightState(true, isManual = false)
+                // Автоматичне вимкнення прожектора через 3 секунди
+                autoFlashOffJob?.cancel()
+                autoFlashOffJob = viewModelScope.launch {
+                    delay(3000L)
+                    setFlashlightState(false, isManual = false)
+                }
+            }
         } else if (detectedGesture == GestureType.IDLE) {
             lastGesture = GestureType.IDLE
         }
     }
 
-    private fun forceSyncCurrentData() {
-        val currentState = _state.value
-        uploadDataToCloud(SensorReading(currentState.currentGesture.name, currentState.x, currentState.y, currentState.z))
+    private fun setFlashlightState(enabled: Boolean, isManual: Boolean) {
+        val actualState = smartActuator.toggleFlashlight(enabled)
+        _state.update { it.copy(isFlashlightOn = actualState) }
+        val prefix = if (isManual) "Manual" else "Auto"
+        logToTerminal("$prefix: Ліхтарик ${if (actualState) "УВІМКНЕНО" else "ВИМКНЕНО"}")
     }
 
-    private fun uploadDataToCloud(reading: SensorReading) {
-        // Запуск фонової корутини
+    private fun checkRemoteRelayOnce(silent: Boolean = false) {
         viewModelScope.launch {
-            _state.update { it.copy(syncStatus = SyncStatus.SYNCING) }
-            logToTerminal("Відправка в хмару: ${reading.sensorType}...")
-
-            repository.save(reading)
-                .onSuccess {
-                    _state.update { it.copy(syncStatus = SyncStatus.SUCCESS) }
-                    logToTerminal("Успішно збережено в хмарі!")
+            repository.fetchRemoteRelayState()
+                .onSuccess { remoteState ->
+                    val previous = _state.value.remoteRelayOn
+                    _state.update { it.copy(remoteRelayOn = remoteState, syncStatus = SyncStatus.SUCCESS) }
+                    if (!silent || previous != remoteState) {
+                        logToTerminal("Cloud-to-Device: Реле = ${if (remoteState) "ON" else "OFF"}")
+                    }
                 }
-                .onFailure { error ->
-                    // Випадок відсутності інтернету або помилки сервера
+                .onFailure {
                     _state.update { it.copy(syncStatus = SyncStatus.ERROR) }
-                    logToTerminal("Помилка хмари: ${error.message}")
-                    _events.send(MonitorEvent.ShowToast("Помилка мережі. Статус: Pending"))
+                    if (!silent) {
+                        _events.send(MonitorEvent.ShowToast("Не вдалося отримати команду з хмари"))
+                    }
                 }
         }
     }
 
-    // --- BLE ЛОГІКА ---
+    // --- Попередні методи BLE та Cloud Upload ---
     private fun scanBleDevices() {
         _state.update { it.copy(bleState = BleState.SCANNING, foundDevices = emptyList()) }
-        logToTerminal("Пошук пристроїв...")
-
+        logToTerminal("Пошук BLE пристроїв...")
         viewModelScope.launch {
             bleConnector.scanDevices().collect { devices ->
                 _state.update { it.copy(bleState = BleState.DISCONNECTED, foundDevices = devices) }
@@ -132,10 +205,9 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
     private fun connectBleDevice(deviceId: String) {
         viewModelScope.launch {
             logToTerminal("Підключення до $deviceId...")
-            val success = bleConnector.connect(deviceId)
-            if (success) {
+            if (bleConnector.connect(deviceId)) {
                 _state.update { it.copy(bleState = BleState.CONNECTED, connectedDevice = deviceId) }
-                logToTerminal("Успішно підключено!")
+                logToTerminal("BLE підключено!")
                 _events.send(MonitorEvent.ShowToast("Підключено до хабу"))
             }
         }
@@ -144,22 +216,41 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
     private fun disconnectBle() {
         bleConnector.disconnect()
         _state.update { it.copy(bleState = BleState.DISCONNECTED, connectedDevice = null) }
-        logToTerminal("Відключено")
+        logToTerminal("BLE відключено")
     }
 
     private fun sendBleCommand(command: String) {
         if (_state.value.bleState == BleState.CONNECTED) {
             viewModelScope.launch {
                 bleConnector.sendData(command)
-                logToTerminal("Відправлено: $command")
+                logToTerminal("BLE TX: $command")
             }
+        }
+    }
+
+    private fun forceSyncCurrentData() {
+        val s = _state.value
+        uploadDataToCloud(SensorReading(s.currentGesture.name, s.x, s.y, s.z))
+    }
+
+    private fun uploadDataToCloud(reading: SensorReading) {
+        viewModelScope.launch {
+            _state.update { it.copy(syncStatus = SyncStatus.SYNCING) }
+            repository.save(reading)
+                .onSuccess {
+                    _state.update { it.copy(syncStatus = SyncStatus.SUCCESS) }
+                    logToTerminal("Cloud TX: ${reading.sensorType} збережено")
+                }
+                .onFailure {
+                    _state.update { it.copy(syncStatus = SyncStatus.ERROR) }
+                    logToTerminal("Cloud помилка: немає мережі")
+                }
         }
     }
 
     private fun logToTerminal(msg: String) {
         _state.update {
-            // Тримаємо останні 5 логів
-            val newLogs = (it.terminalLogs + msg).takeLast(5)
+            val newLogs = (it.terminalLogs + msg).takeLast(6)
             it.copy(terminalLogs = newLogs)
         }
     }

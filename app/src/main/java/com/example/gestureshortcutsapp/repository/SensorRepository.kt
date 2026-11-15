@@ -24,4 +24,15 @@ class SensorRepository {
             }
         }
     }
+
+    suspend fun fetchRemoteRelayState(): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val response = api.getRemoteRelayCommand()
+            if (response.isSuccessful && response.body() != null) {
+                response.body()!!.relayEnabled
+            } else {
+                throw Exception("Помилка читання команди: ${response.code()}")
+            }
+        }
+    }
 }

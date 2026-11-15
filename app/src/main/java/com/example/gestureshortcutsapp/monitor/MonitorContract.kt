@@ -14,33 +14,49 @@ enum class BleState { DISCONNECTED, SCANNING, CONNECTED }
 enum class SyncStatus { IDLE, SYNCING, SUCCESS, ERROR }
 
 data class MonitorState(
-    // Дані сенсора
+    // Сенсор (Л.Р. 1)
     val x: Float = 0f,
     val y: Float = 0f,
     val z: Float = 0f,
     val currentGesture: GestureType = GestureType.IDLE,
     val isSensorRunning: Boolean = false,
 
-    // Дані BLE
+    // BLE (Л.Р. 2)
     val bleState: BleState = BleState.DISCONNECTED,
     val foundDevices: List<String> = emptyList(),
     val connectedDevice: String? = null,
-    val terminalLogs: List<String> = emptyList(),
 
-    val syncStatus: SyncStatus = SyncStatus.IDLE
+    // Хмара (Л.Р. 3)
+    val syncStatus: SyncStatus = SyncStatus.IDLE,
+
+    // Актуатори та зворотний зв'язок (Л.Р. 4)
+    val isFlashlightOn: Boolean = false,
+    val isAutoControlEnabled: Boolean = true,
+    val remoteRelayOn: Boolean = false,
+
+    // Логи терміналу
+    val terminalLogs: List<String> = emptyList()
 )
 
 // Action - що зробив користувач
 sealed interface MonitorAction {
+    // Життєвий цикл сенсора
     data object StartSensor : MonitorAction
     data object StopSensor : MonitorAction
 
-    // BLE Actions
+    // Дії BLE
     data object ScanBleClick : MonitorAction
     data class ConnectDeviceClick(val deviceId: String) : MonitorAction
     data object DisconnectBleClick : MonitorAction
 
+    // Дії Хмари
     data object ForceSyncClick : MonitorAction
+    data object PollRemoteCommandClick : MonitorAction
+
+    // Дії Manual Control (Л.Р. 4)
+    data class ToggleFlashlightClick(val enabled: Boolean) : MonitorAction
+    data class ToggleAutoModeClick(val enabled: Boolean) : MonitorAction
+    data object TestAlarmClick : MonitorAction
 }
 
 // Event - разові події
