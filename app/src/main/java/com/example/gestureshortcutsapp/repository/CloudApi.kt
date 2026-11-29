@@ -6,10 +6,11 @@ import retrofit2.http.GET
 import retrofit2.http.POST
 
 interface CloudApi {
-    // Імітація відправки даних на сервер
-    @POST("posts")
+    // Запис телеметрії жестів у гілку /readings в Firebase
+    @POST("readings.json")
     suspend fun uploadSensorData(@Body payload: SensorPayload): Response<Unit>
 
-    @GET("todos/1")
-    suspend fun getRemoteRelayCommand(): Response<RemoteCommandResponse>
+    // Читання стану дистанційного реле з гілки /control/relay в Firebase
+    @GET("control/relay.json")
+    suspend fun getRemoteRelayCommand(): Response<Boolean>
 }

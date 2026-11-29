@@ -8,7 +8,7 @@ import retrofit2.converter.gson.GsonConverterFactory
 class SensorRepository {
     // Ініціалізація Retrofit
     private val retrofit = Retrofit.Builder()
-        .baseUrl("https://jsonplaceholder.typicode.com/")
+        .baseUrl("https://appgestureshortcuts-76825-default-rtdb.europe-west1.firebasedatabase.app/")
         .addConverterFactory(GsonConverterFactory.create())
         .build()
 
@@ -29,7 +29,7 @@ class SensorRepository {
         runCatching {
             val response = api.getRemoteRelayCommand()
             if (response.isSuccessful && response.body() != null) {
-                response.body()!!.relayEnabled
+                response.body()!!
             } else {
                 throw Exception("Помилка читання команди: ${response.code()}")
             }

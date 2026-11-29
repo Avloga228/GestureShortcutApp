@@ -26,9 +26,3 @@ fun SensorReading.toPayload() = SensorPayload(
     y = this.y,
     z = this.z
 )
-
-data class RemoteCommandResponse(
-    @SerializedName("id") val id: Int,
-    @SerializedName("title") val title: String,
-    @SerializedName("completed") val relayEnabled: Boolean
-)
