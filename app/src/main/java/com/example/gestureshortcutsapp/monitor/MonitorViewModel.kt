@@ -7,6 +7,7 @@ import com.example.gestureshortcutsapp.helpers.DecisionEngine
 import com.example.gestureshortcutsapp.helpers.MockBleScanner
 import com.example.gestureshortcutsapp.helpers.SensorReader
 import com.example.gestureshortcutsapp.helpers.SmartActuator
+import com.example.gestureshortcutsapp.repository.AppContainer
 import com.example.gestureshortcutsapp.repository.SensorReading
 import com.example.gestureshortcutsapp.repository.SensorRepository
 import kotlinx.coroutines.Job
@@ -29,7 +30,10 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
     private val bleConnector = MockBleScanner()
     private val smartActuator = SmartActuator(app)
     private val decisionEngine = DecisionEngine()
-    private val repository = SensorRepository()
+    private val repository = AppContainer.provideRepository(app)
+
+    private var lastSavedMagnitude: Float = 9.81f
+    private var lastDbSaveTime: Long = 0L
 
     private val _state = MutableStateFlow(MonitorState())
     val state: StateFlow<MonitorState> = _state.asStateFlow()
@@ -125,21 +129,39 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(x = ax, y = ay, z = az, currentGesture = detectedGesture) }
 
         // Реагуємо лише в момент зміни жесту на новий активний стан
-        if (detectedGesture != lastGesture && detectedGesture != GestureType.IDLE) {
-            lastGesture = detectedGesture
+        val isGestureChanged = detectedGesture != lastGesture && detectedGesture != GestureType.IDLE
+        val deltaMag = abs(mag - lastSavedMagnitude)
+        val isSignificantDelta = deltaMag > 1.2f && (now - lastDbSaveTime) > 300L
 
-            // 1. Відправка команди по BLE (Л.Р. 2)
+        if (isGestureChanged) {
+            lastGesture = detectedGesture
+            lastSavedMagnitude = mag
+            lastDbSaveTime = now
+
             sendBleCommand(detectedGesture.command)
 
-            // 2. Відправка телеметрії в хмару (Л.Р. 3)
-            uploadDataToCloud(SensorReading(detectedGesture.name, ax, ay, az))
-
-            // 3. Прийняття рішення та активація виконавчих пристроїв (Л.Р. 4)
             val decision = decisionEngine.evaluate(
                 gesture = detectedGesture,
                 magnitude = mag,
                 shakeThreshold = 12.5f,
                 isAutoControlEnabled = _state.value.isAutoControlEnabled
+            )
+
+            val actuatorActivated = decision.triggerAlarmVibration ||
+                    decision.triggerShortHaptic ||
+                    decision.activateFlashlight
+
+            // Запис події в Room + відправка в Firebase
+            uploadDataToCloud(
+                SensorReading(
+                    sensorType = detectedGesture.name,
+                    x = ax,
+                    y = ay,
+                    z = az,
+                    magnitude = mag,
+                    actionTriggered = actuatorActivated,
+                    timestamp = now
+                )
             )
 
             if (decision.triggerAlarmVibration) {
@@ -152,15 +174,35 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
 
             if (decision.activateFlashlight) {
                 setFlashlightState(true, isManual = false)
-                // Автоматичне вимкнення прожектора через 3 секунди
                 autoFlashOffJob?.cancel()
                 autoFlashOffJob = viewModelScope.launch {
                     delay(3000L)
                     setFlashlightState(false, isManual = false)
                 }
             }
-        } else if (detectedGesture == GestureType.IDLE) {
-            lastGesture = GestureType.IDLE
+        } else {
+            if (detectedGesture == GestureType.IDLE) {
+                lastGesture = GestureType.IDLE
+            }
+            // Локальний запис у Room при плавній зміні нахилу для побудови хвиль на графіку
+            if (isSignificantDelta) {
+                lastSavedMagnitude = mag
+                lastDbSaveTime = now
+                viewModelScope.launch {
+                    repository.save(
+                        reading = SensorReading(
+                            sensorType = detectedGesture.name,
+                            x = ax,
+                            y = ay,
+                            z = az,
+                            magnitude = mag,
+                            actionTriggered = false,
+                            timestamp = now
+                        ),
+                        uploadToCloud = false
+                    )
+                }
+            }
         }
     }
 
@@ -190,7 +232,7 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // --- Попередні методи BLE та Cloud Upload ---
+    // --- BLE та Cloud Upload ---
     private fun scanBleDevices() {
         _state.update { it.copy(bleState = BleState.SCANNING, foundDevices = emptyList()) }
         logToTerminal("Пошук BLE пристроїв...")
@@ -230,7 +272,7 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun forceSyncCurrentData() {
         val s = _state.value
-        uploadDataToCloud(SensorReading(s.currentGesture.name, s.x, s.y, s.z))
+        uploadDataToCloud(SensorReading(s.currentGesture.name, s.x, s.y, s.z, sqrt(s.x * s.x + s.y * s.y + s.z * s.z)))
     }
 
     private fun uploadDataToCloud(reading: SensorReading) {

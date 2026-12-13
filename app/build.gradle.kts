@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+    id("com.google.devtools.ksp")
 }
 
 android {
@@ -37,6 +38,9 @@ android {
     buildFeatures {
         compose = true
     }
+    androidResources {
+        noCompress += "tflite"
+    }
 }
 
 dependencies {
@@ -59,4 +63,12 @@ dependencies {
     implementation("com.squareup.retrofit2:retrofit:2.9.0")
     // Конвертер Gson для перетворення об'єктів Kotlin у JSON
     implementation("com.squareup.retrofit2:converter-gson:2.9.0")
+
+    // Room Persistence Library
+    val roomVersion = "2.7.1"
+    implementation("androidx.room:room-runtime:$roomVersion")
+    implementation("androidx.room:room-ktx:$roomVersion")
+    ksp("androidx.room:room-compiler:$roomVersion")
+
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
 }
