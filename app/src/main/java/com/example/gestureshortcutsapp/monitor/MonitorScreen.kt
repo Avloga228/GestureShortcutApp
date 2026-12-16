@@ -109,6 +109,55 @@ fun MonitorContent(state: MonitorState, onAction: (MonitorAction) -> Unit) {
             }
         }
 
+        // БЛОК 1.5: AI Insights - прогноз нейромережі TensorFlow Lite (Л.Р. 6)
+        item {
+            val confidencePct = (state.aiConfidence * 100).toInt()
+            val isAnomaly = state.aiClassLabel == "ANOMALY_SHAKE"
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isAnomaly) Color(0xFF4A1818) else MaterialTheme.colorScheme.secondaryContainer
+                )
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "AI Insights (TensorFlow Lite)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp
+                        )
+                        if (state.isHighFreqDbMode) {
+                            Text(
+                                text = "DB: 100ms (Turbo)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF81C784)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Current Activity: ${state.aiClassLabel} ($confidencePct%)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    LinearProgressIndicator(
+                        progress = { state.aiConfidence.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(6.dp)
+                    )
+                }
+            }
+        }
+
         // БЛОК 2: Manual Control та Cloud-to-Device (Л.Р. 4)
         item {
             Card(

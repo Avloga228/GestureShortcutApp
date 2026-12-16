@@ -4,12 +4,13 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.gestureshortcutsapp.helpers.DecisionEngine
+import com.example.gestureshortcutsapp.helpers.GestureClassifier
 import com.example.gestureshortcutsapp.helpers.MockBleScanner
 import com.example.gestureshortcutsapp.helpers.SensorReader
 import com.example.gestureshortcutsapp.helpers.SmartActuator
 import com.example.gestureshortcutsapp.repository.AppContainer
 import com.example.gestureshortcutsapp.repository.SensorReading
-import com.example.gestureshortcutsapp.repository.SensorRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -30,10 +32,8 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
     private val bleConnector = MockBleScanner()
     private val smartActuator = SmartActuator(app)
     private val decisionEngine = DecisionEngine()
+    private val gestureClassifier = GestureClassifier(app)
     private val repository = AppContainer.provideRepository(app)
-
-    private var lastSavedMagnitude: Float = 9.81f
-    private var lastDbSaveTime: Long = 0L
 
     private val _state = MutableStateFlow(MonitorState())
     val state: StateFlow<MonitorState> = _state.asStateFlow()
@@ -48,6 +48,17 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
     private var lastShakeTimestamp: Long = 0L
     private var lastGesture: GestureType = GestureType.IDLE
 
+    // Контроль дельта-запису у БД Room (Л.Р. 5 + Л.Р. 6)
+    private var lastSavedMagnitude: Float = 9.81f
+    private var lastDbSaveTime: Long = 0L
+    private var dbSaveIntervalMs: Long = 300L
+
+    // Кільцевий буфер на останні 20 вимірів акселерометра для TFLite (Л.Р. 6)
+    private val windowSize = 20
+    private val circularBuffer = ArrayDeque<FloatArray>(windowSize)
+    private var sampleCounter = 0
+    private var lastAiAnomalyTime = 0L
+
     fun onAction(action: MonitorAction) {
         when (action) {
             MonitorAction.StartSensor -> startMonitoring()
@@ -58,7 +69,6 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
             MonitorAction.ForceSyncClick -> forceSyncCurrentData()
             MonitorAction.PollRemoteCommandClick -> checkRemoteRelayOnce()
 
-            // Обробка ручного керування актуаторами (Manual Control)
             is MonitorAction.ToggleFlashlightClick -> setFlashlightState(action.enabled, isManual = true)
             is MonitorAction.ToggleAutoModeClick -> {
                 _state.update { it.copy(isAutoControlEnabled = action.enabled) }
@@ -81,7 +91,6 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        // Запуск періодичного опитування хмари (Polling кожні 5 секунд)
         if (pollingJob == null) {
             pollingJob = viewModelScope.launch {
                 while (isActive) {
@@ -99,7 +108,6 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
         pollingJob = null
         autoFlashOffJob?.cancel()
 
-        // Гарантовано вимикаємо ліхтарик при згортанні програми
         if (_state.value.isFlashlightOn) {
             smartActuator.toggleFlashlight(false)
         }
@@ -117,8 +125,33 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
         val mag = sqrt(ax * ax + ay * ay + az * az)
         val isStable = mag in 8.5f..11.2f
 
+        // 1. Оновлення кільцевого буфера (Circular Buffer) для TensorFlow Lite
+        if (circularBuffer.size == windowSize) {
+            circularBuffer.removeFirst()
+        }
+        circularBuffer.addLast(floatArrayOf(ax, ay, az))
+        sampleCounter++
+
+        if (circularBuffer.size < windowSize) {
+            _state.update {
+                it.copy(aiClassLabel = "Збір вікна (${circularBuffer.size}/$windowSize)...")
+            }
+        } else if (sampleCounter % 5 == 0) {
+            // Перетворюємо буфер 20x3 у плаский масив FloatArray(60) для вхідного тензора
+            val windowSnapshot = FloatArray(windowSize * 3)
+            circularBuffer.forEachIndexed { idx, triple ->
+                windowSnapshot[idx * 3] = triple[0]
+                windowSnapshot[idx * 3 + 1] = triple[1]
+                windowSnapshot[idx * 3 + 2] = triple[2]
+            }
+            runAiInference(windowSnapshot, now)
+        }
+
+        val shakeThreshold = 17.5f
+
+        // 2. Базове розпізнавання жестів (Л.Р. 1)
         val detectedGesture = when {
-            mag > 12.5f -> { lastShakeTimestamp = now; GestureType.SHAKE }
+            mag > shakeThreshold -> { lastShakeTimestamp = now; GestureType.SHAKE }
             (now - lastShakeTimestamp) < 800L -> GestureType.SHAKE
             (ax > 6.5f) && (abs(ay) < 3.5f) && isStable -> GestureType.LEFT_TILT
             (ax < -6.5f) && (abs(ay) < 3.5f) && isStable -> GestureType.RIGHT_TILT
@@ -128,10 +161,9 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
 
         _state.update { it.copy(x = ax, y = ay, z = az, currentGesture = detectedGesture) }
 
-        // Реагуємо лише в момент зміни жесту на новий активний стан
         val isGestureChanged = detectedGesture != lastGesture && detectedGesture != GestureType.IDLE
         val deltaMag = abs(mag - lastSavedMagnitude)
-        val isSignificantDelta = deltaMag > 1.2f && (now - lastDbSaveTime) > 300L
+        val isSignificantDelta = deltaMag > 1.2f && (now - lastDbSaveTime) > dbSaveIntervalMs
 
         if (isGestureChanged) {
             lastGesture = detectedGesture
@@ -143,7 +175,7 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
             val decision = decisionEngine.evaluate(
                 gesture = detectedGesture,
                 magnitude = mag,
-                shakeThreshold = 12.5f,
+                shakeThreshold = shakeThreshold,
                 isAutoControlEnabled = _state.value.isAutoControlEnabled
             )
 
@@ -151,7 +183,6 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
                     decision.triggerShortHaptic ||
                     decision.activateFlashlight
 
-            // Запис події в Room + відправка в Firebase
             uploadDataToCloud(
                 SensorReading(
                     sensorType = detectedGesture.name,
@@ -173,18 +204,12 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             if (decision.activateFlashlight) {
-                setFlashlightState(true, isManual = false)
-                autoFlashOffJob?.cancel()
-                autoFlashOffJob = viewModelScope.launch {
-                    delay(3000L)
-                    setFlashlightState(false, isManual = false)
-                }
+                triggerTimedFlashlight()
             }
         } else {
             if (detectedGesture == GestureType.IDLE) {
                 lastGesture = GestureType.IDLE
             }
-            // Локальний запис у Room при плавній зміні нахилу для побудови хвиль на графіку
             if (isSignificantDelta) {
                 lastSavedMagnitude = mag
                 lastDbSaveTime = now
@@ -203,6 +228,49 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }
+        }
+    }
+
+    // Запуск ML-прогнозу у фоновому CPU-потоці Dispatchers.Default (Л.Р. 6)
+    private fun runAiInference(windowInput: FloatArray, now: Long) {
+        viewModelScope.launch {
+            val prediction = withContext(Dispatchers.Default) {
+                gestureClassifier.classify(windowInput)
+            }
+
+            // Інтеграція з Л.Р. 5: при виявленні ACTIVE_MOTION прискорюємо запис у Room
+            val highFreq = prediction.label == "ACTIVE_MOTION" && prediction.confidence >= 0.70f
+            dbSaveIntervalMs = if (highFreq) 100L else 300L
+
+            _state.update {
+                it.copy(
+                    aiClassLabel = prediction.label,
+                    aiConfidence = prediction.confidence,
+                    isHighFreqDbMode = highFreq
+                )
+            }
+
+            // Інтеграція з Л.Р. 4: при виявленні ANOMALY_SHAKE активуємо актуатор
+            if (prediction.label == "ANOMALY_SHAKE" &&
+                prediction.confidence >= 0.75f &&
+                _state.value.isAutoControlEnabled &&
+                (now - lastAiAnomalyTime) > 3500L
+            ) {
+                lastAiAnomalyTime = now
+                smartActuator.triggerAlarm()
+                triggerTimedFlashlight()
+                val pct = (prediction.confidence * 100).toInt()
+                logToTerminal("AI-ТРИВОГА: Аномалія ($pct%) -> Актуатор!")
+            }
+        }
+    }
+
+    private fun triggerTimedFlashlight() {
+        setFlashlightState(true, isManual = false)
+        autoFlashOffJob?.cancel()
+        autoFlashOffJob = viewModelScope.launch {
+            delay(3000L)
+            setFlashlightState(false, isManual = false)
         }
     }
 
@@ -232,7 +300,6 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // --- BLE та Cloud Upload ---
     private fun scanBleDevices() {
         _state.update { it.copy(bleState = BleState.SCANNING, foundDevices = emptyList()) }
         logToTerminal("Пошук BLE пристроїв...")
@@ -272,20 +339,21 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun forceSyncCurrentData() {
         val s = _state.value
-        uploadDataToCloud(SensorReading(s.currentGesture.name, s.x, s.y, s.z, sqrt(s.x * s.x + s.y * s.y + s.z * s.z)))
+        val mag = sqrt(s.x * s.x + s.y * s.y + s.z * s.z)
+        uploadDataToCloud(SensorReading(s.currentGesture.name, s.x, s.y, s.z, magnitude = mag))
     }
 
     private fun uploadDataToCloud(reading: SensorReading) {
         viewModelScope.launch {
             _state.update { it.copy(syncStatus = SyncStatus.SYNCING) }
-            repository.save(reading)
+            repository.save(reading, uploadToCloud = true)
                 .onSuccess {
                     _state.update { it.copy(syncStatus = SyncStatus.SUCCESS) }
                     logToTerminal("Cloud TX: ${reading.sensorType} збережено")
                 }
                 .onFailure {
                     _state.update { it.copy(syncStatus = SyncStatus.ERROR) }
-                    logToTerminal("Cloud помилка: немає мережі")
+                    logToTerminal("Cloud: Збережено локально (Pending)")
                 }
         }
     }
@@ -295,5 +363,10 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
             val newLogs = (it.terminalLogs + msg).takeLast(6)
             it.copy(terminalLogs = newLogs)
         }
+    }
+
+    override fun onCleared() {
+        gestureClassifier.close()
+        super.onCleared()
     }
 }

@@ -34,6 +34,11 @@ data class MonitorState(
     val isAutoControlEnabled: Boolean = true,
     val remoteRelayOn: Boolean = false,
 
+    // Локальний ML / TensorFlow Lite (Л.Р. 6)
+    val aiClassLabel: String = "Збір вікна (0/20)...",
+    val aiConfidence: Float = 0f,
+    val isHighFreqDbMode: Boolean = false,
+
     // Логи терміналу
     val terminalLogs: List<String> = emptyList()
 )

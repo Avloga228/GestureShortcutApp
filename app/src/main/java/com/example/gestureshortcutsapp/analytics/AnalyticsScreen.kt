@@ -97,7 +97,7 @@ fun AnalyticsContent(state: AnalyticsState, onAction: (AnalyticsAction) -> Unit)
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text("Динаміка прискорення (останні 50)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                        Text("Поріг: 12.5", fontSize = 12.sp, color = Color(0xFFEF5350))
+                        Text("Поріг: 17.5", fontSize = 12.sp, color = Color(0xFFEF5350))
                     }
                     Spacer(modifier = Modifier.height(10.dp))
 
@@ -231,7 +231,7 @@ fun SensorLineChart(records: List<SensorRecord>, modifier: Modifier = Modifier) 
             }
 
             // Червона лінія критичного порогу тривоги (12.5 м/с^2)
-            val thresholdY = height - (12.5f / maxY) * height
+            val thresholdY = height - (17.5f / maxY) * height
             drawLine(
                 color = Color(0xFFEF5350).copy(alpha = 0.7f),
                 start = Offset(0f, thresholdY),
