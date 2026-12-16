@@ -21,7 +21,15 @@ class SensorRepository(private val dao: SensorDao) {
     // Offline-first збереження: 1) локально в Room -> 2) відправка в хмару
     suspend fun save(reading: SensorReading, uploadToCloud: Boolean = true): Result<Unit> =
         withContext(Dispatchers.IO) {
-            val insertedId = dao.insert(reading.toRecord()).toInt()
+            val insertedId = try {
+                val id = dao.insert(reading.toRecord()).toInt()
+                dao.trimOldRecords(500)
+                id
+            } catch (e: Exception) {
+                // Безпечна обробка помилки, якщо в пам'яті смартфона закінчилося місце
+                return@withContext Result.failure(e)
+            }
+
             if (!uploadToCloud) {
                 return@withContext Result.success(Unit)
             }

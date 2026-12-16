@@ -27,7 +27,7 @@ import kotlin.math.sqrt
 
 class MonitorViewModel(app: Application) : AndroidViewModel(app) {
 
-    // Помічники та репозиторій
+    // Залежності через Manual DI (AppContainer) та модулі системи
     private val sensorReader = SensorReader(app)
     private val bleConnector = MockBleScanner()
     private val smartActuator = SmartActuator(app)
@@ -47,6 +47,13 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
 
     private var lastShakeTimestamp: Long = 0L
     private var lastGesture: GestureType = GestureType.IDLE
+    private var lastCustomRuleTime: Long = 0L
+
+    // Змінні Low-Pass фільтра для шумопоглинання (Л.Р. 7)
+    private var filteredX: Float = 0f
+    private var filteredY: Float = 9.81f
+    private var filteredZ: Float = 0f
+    private var isFilterInitialized = false
 
     // Контроль дельта-запису у БД Room (Л.Р. 5 + Л.Р. 6)
     private var lastSavedMagnitude: Float = 9.81f
@@ -58,6 +65,15 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
     private val circularBuffer = ArrayDeque<FloatArray>(windowSize)
     private var sampleCounter = 0
     private var lastAiAnomalyTime = 0L
+
+    init {
+        // Підписка на останні 5 записів із БД Room для віджета Dashboard (Л.Р. 7)
+        viewModelScope.launch {
+            repository.history(5).collect { latestFive ->
+                _state.update { it.copy(recentRecords = latestFive) }
+            }
+        }
+    }
 
     fun onAction(action: MonitorAction) {
         when (action) {
@@ -77,6 +93,19 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
             MonitorAction.TestAlarmClick -> {
                 smartActuator.triggerAlarm()
                 logToTerminal("Manual: Тест вібросигналу")
+            }
+
+            // Smart-сценарії та фільтрація шумів (Л.Р. 7)
+            is MonitorAction.ToggleCustomRuleClick -> {
+                _state.update { it.copy(isCustomRuleEnabled = action.enabled) }
+                logToTerminal("Smart-сценарій: ${if (action.enabled) "УВІМК" else "ВИМК"}")
+            }
+            is MonitorAction.UpdateCustomThreshold -> {
+                _state.update { it.copy(customXThreshold = action.threshold) }
+            }
+            is MonitorAction.ToggleNoiseFilterClick -> {
+                _state.update { it.copy(isNoiseFilterEnabled = action.enabled) }
+                logToTerminal("Фільтр шумів (LPF): ${if (action.enabled) "УВІМК" else "ВИМК"}")
             }
         }
     }
@@ -120,12 +149,40 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun processSensorData(ax: Float, ay: Float, az: Float) {
+    private fun processSensorData(rawX: Float, rawY: Float, rawZ: Float) {
         val now = System.currentTimeMillis()
+        val currentState = _state.value
+
+        // 0. Шумопоглинання (Low-Pass Filter) для захисту від хибних спрацювань (Л.Р. 7)
+        val ax: Float
+        val ay: Float
+        val az: Float
+        if (currentState.isNoiseFilterEnabled) {
+            if (!isFilterInitialized) {
+                filteredX = rawX
+                filteredY = rawY
+                filteredZ = rawZ
+                isFilterInitialized = true
+            } else {
+                val alpha = 0.65f
+                filteredX = alpha * filteredX + (1f - alpha) * rawX
+                filteredY = alpha * filteredY + (1f - alpha) * rawY
+                filteredZ = alpha * filteredZ + (1f - alpha) * rawZ
+            }
+            ax = filteredX
+            ay = filteredY
+            az = filteredZ
+        } else {
+            ax = rawX
+            ay = rawY
+            az = rawZ
+        }
+
         val mag = sqrt(ax * ax + ay * ay + az * az)
         val isStable = mag in 8.5f..11.2f
+        val shakeThreshold = 17.5f
 
-        // 1. Оновлення кільцевого буфера (Circular Buffer) для TensorFlow Lite
+        // 1. Оновлення кільцевого буфера (Circular Buffer) для TensorFlow Lite (Л.Р. 6)
         if (circularBuffer.size == windowSize) {
             circularBuffer.removeFirst()
         }
@@ -137,7 +194,6 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
                 it.copy(aiClassLabel = "Збір вікна (${circularBuffer.size}/$windowSize)...")
             }
         } else if (sampleCounter % 5 == 0) {
-            // Перетворюємо буфер 20x3 у плаский масив FloatArray(60) для вхідного тензора
             val windowSnapshot = FloatArray(windowSize * 3)
             circularBuffer.forEachIndexed { idx, triple ->
                 windowSnapshot[idx * 3] = triple[0]
@@ -146,8 +202,6 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
             }
             runAiInference(windowSnapshot, now)
         }
-
-        val shakeThreshold = 17.5f
 
         // 2. Базове розпізнавання жестів (Л.Р. 1)
         val detectedGesture = when {
@@ -160,6 +214,33 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         _state.update { it.copy(x = ax, y = ay, z = az, currentGesture = detectedGesture) }
+
+        // 3. Перевірка користувацького Smart-сценарію: "Якщо |X| > поріг, увімкнути вібрацію" (Л.Р. 7)
+        if (currentState.isCustomRuleEnabled &&
+            abs(ax) > currentState.customXThreshold &&
+            (now - lastCustomRuleTime) > 2500L
+        ) {
+            lastCustomRuleTime = now
+            lastSavedMagnitude = mag
+            lastDbSaveTime = now
+
+            smartActuator.triggerAlarm()
+            sendBleCommand("CMD_SMART_RULE_X")
+            logToTerminal("Smart-сценарій: |X|=${"%.1f".format(abs(ax))} > ${"%.1f".format(currentState.customXThreshold)} -> Вібрація!")
+
+            uploadDataToCloud(
+                SensorReading(
+                    sensorType = "SMART_RULE_X",
+                    x = ax,
+                    y = ay,
+                    z = az,
+                    magnitude = mag,
+                    actionTriggered = true,
+                    timestamp = now
+                )
+            )
+            return
+        }
 
         val isGestureChanged = detectedGesture != lastGesture && detectedGesture != GestureType.IDLE
         val deltaMag = abs(mag - lastSavedMagnitude)
@@ -174,9 +255,12 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
 
             val decision = decisionEngine.evaluate(
                 gesture = detectedGesture,
+                xValue = ax,
                 magnitude = mag,
                 shakeThreshold = shakeThreshold,
-                isAutoControlEnabled = _state.value.isAutoControlEnabled
+                isAutoControlEnabled = currentState.isAutoControlEnabled,
+                isCustomRuleEnabled = false,
+                customXThreshold = currentState.customXThreshold
             )
 
             val actuatorActivated = decision.triggerAlarmVibration ||
@@ -238,7 +322,6 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
                 gestureClassifier.classify(windowInput)
             }
 
-            // Інтеграція з Л.Р. 5: при виявленні ACTIVE_MOTION прискорюємо запис у Room
             val highFreq = prediction.label == "ACTIVE_MOTION" && prediction.confidence >= 0.70f
             dbSaveIntervalMs = if (highFreq) 100L else 300L
 
@@ -250,7 +333,6 @@ class MonitorViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
 
-            // Інтеграція з Л.Р. 4: при виявленні ANOMALY_SHAKE активуємо актуатор
             if (prediction.label == "ANOMALY_SHAKE" &&
                 prediction.confidence >= 0.75f &&
                 _state.value.isAutoControlEnabled &&

@@ -10,7 +10,7 @@ interface SensorDao {
     @Insert
     suspend fun insert(record: SensorRecord): Long
 
-    // Отримання останніх 50 записів для побудови графіка в реальному часі
+    // Отримання останніх N записів для графіка та віджета Dashboard
     @Query("SELECT * FROM sensor_records ORDER BY timestamp DESC LIMIT :limit")
     fun latest(limit: Int = 50): Flow<List<SensorRecord>>
 
@@ -18,11 +18,15 @@ interface SensorDao {
     @Query("SELECT * FROM sensor_records WHERE synced = 0")
     suspend fun unsynced(): List<SensorRecord>
 
-    // Позначення запису як синхронізованого (повертає кількість оновлених рядків)
+    // Позначення запису як синхронізованого
     @Query("UPDATE sensor_records SET synced = 1 WHERE id = :id")
     suspend fun markSynced(id: Int): Int
 
-    // Очищення історії (повертає кількість видалених рядків)
+    // Автоматичне очищення найстаріших записів (захист від переповнення пам'яті)
+    @Query("DELETE FROM sensor_records WHERE id NOT IN (SELECT id FROM sensor_records ORDER BY timestamp DESC LIMIT :maxRows)")
+    suspend fun trimOldRecords(maxRows: Int = 500): Int
+
+    // Повне очищення історії
     @Query("DELETE FROM sensor_records")
     suspend fun clearAll(): Int
 }

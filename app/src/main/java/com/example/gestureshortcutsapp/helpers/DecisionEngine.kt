@@ -1,31 +1,41 @@
 package com.example.gestureshortcutsapp.helpers
 
 import com.example.gestureshortcutsapp.monitor.GestureType
+import kotlin.math.abs
 
-// Результат роботи логічного блоку: які актуатори потрібно активувати
 data class ActuatorCommand(
     val activateFlashlight: Boolean = false,
     val triggerAlarmVibration: Boolean = false,
     val triggerShortHaptic: Boolean = false,
+    val triggerCustomRuleAction: Boolean = false,
     val reason: String = "Без дій"
 )
 
 class DecisionEngine {
 
-    // Алгоритм прийняття рішень (IF sensor_value > threshold THEN activate_actuator)
+    // Алгоритм прийняття рішень (базові пороги + користувацький Smart-сценарій)
     fun evaluate(
         gesture: GestureType,
+        xValue: Float,
         magnitude: Float,
         shakeThreshold: Float,
-        isAutoControlEnabled: Boolean
+        isAutoControlEnabled: Boolean,
+        isCustomRuleEnabled: Boolean,
+        customXThreshold: Float
     ): ActuatorCommand {
-        // Якщо автоматичний режим вимкнено користувачем у Manual Control - блокуємо реакції
+        // 1. Перевірка користувацького Smart-сценарію: "Якщо |X| > поріг, увімкнути вібрацію"
+        if (isCustomRuleEnabled && abs(xValue) > customXThreshold) {
+            return ActuatorCommand(
+                triggerCustomRuleAction = true,
+                reason = "Smart-сценарій: |X| (${"%.1f".format(abs(xValue))}) > ${"%.1f".format(customXThreshold)}"
+            )
+        }
+
         if (!isAutoControlEnabled) {
             return ActuatorCommand(reason = "Автоматичний режим вимкнено")
         }
 
         return when {
-            // Критичне перевищення порогу прискорення (струшування) -> прожектор + тривожна вібрація
             gesture == GestureType.SHAKE || magnitude > shakeThreshold -> {
                 ActuatorCommand(
                     activateFlashlight = true,
@@ -34,7 +44,6 @@ class DecisionEngine {
                 )
             }
 
-            // Розпізнано нахил -> короткий тактильний відгук підтвердження команди
             gesture == GestureType.LEFT_TILT ||
                     gesture == GestureType.RIGHT_TILT ||
                     gesture == GestureType.FORWARD_TILT -> {
